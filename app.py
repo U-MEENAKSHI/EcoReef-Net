@@ -64,12 +64,14 @@ app.config["MAX_CONTENT_LENGTH"] = 128 * 1024 * 1024  # 128 MB upload cap
 
 # MongoDB Setup
 try:
-    mongo_client = MongoClient("mongodb://localhost:27017/", serverSelectionTimeoutMS=2000)
-    db = mongo_client.ecoreef
-    records_collection = db.records
+   mongo_uri = os.getenv("MONGODB_URI")
+
+   mongo_client = MongoClient(mongo_uri, serverSelectionTimeoutMS=5000)
+   db = mongo_client.ecoreef
+   records_collection = db.records
     # Quick connectivity test
-    mongo_client.server_info()
-    print("[EcoReef-Net] ✓ Connected to MongoDB local instance.")
+   mongo_client.server_info()
+   print("[EcoReef-Net] ✓ Connected to MongoDB local instance.")
 except Exception as e:
     print(f"[EcoReef-Net] ⚠ MongoDB not available locally: {e}")
     mongo_client = None
