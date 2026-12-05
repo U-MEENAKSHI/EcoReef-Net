@@ -198,9 +198,7 @@ class FasterRCNNDetector:
                 self.load_finetuned_weights(checkpoint_path)
             except Exception as ckpt_err:
                 print(f"[EcoReef-Net] ⚠ Checkpoint incompatible with MobileNetV3 backbone: {ckpt_err}")
-                stale_path = checkpoint_path.with_suffix(".resnet50.pth")
-                checkpoint_path.rename(stale_path)
-                print(f"[EcoReef-Net]   → Renamed to {stale_path.name}. Using COCO pretrained weights.")
+                print("[EcoReef-Net] Using COCO pretrained weights.")
 
         self._model.to(self.device)
         self._model.eval()
