@@ -1,245 +1,488 @@
-import os
-import cv2
+
+import json
 import time
-import numpy as np
-import pandas as pd
+import random
 from pathlib import Path
 
+import cv2
+import numpy as np
 import torch
-import torchvision
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import Dataset, DataLoader
+from torchvision.models.detection import (
+    fasterrcnn_mobilenet_v3_large_fpn,
+    FasterRCNN_MobileNet_V3_Large_FPN_Weights
+)
 from torchvision.models.detection.faster_rcnn import FastRCNNPredictor
-from torchvision.models.detection import fasterrcnn_resnet50_fpn, FasterRCNN_ResNet50_FPN_Weights
-
-try:
-    import albumentations as A
-    from albumentations.pytorch.transforms import ToTensorV2
-    HAS_ALBU = True
-except ImportError:
-    HAS_ALBU = False
-    print("Warning: albumentations not found. Running without augmentations.")
 
 
-# ─────────────────────────────────────────────────────────────────────
+# ============================================================
 # CONFIGURATION
-# ─────────────────────────────────────────────────────────────────────
-DEVICE = torch.device('cuda') if torch.cuda.is_available() else torch.device('cpu')
-BASE_DIR = Path("dataset/images")
-CSV_PATH = Path("dataset/annotations.csv")
-CHECKPOINT_DIR = Path("checkpoints")
-NUM_EPOCHS = 10
-BATCH_SIZE = 4
+# ============================================================
 
-# Map string labels to integer classes
-LABEL_MAP = {
-    "Background": 0,
+BASE_DIR = Path(__file__).resolve().parent
+DATASET_ROOT = BASE_DIR / "dataset"
+CHECKPOINT_DIR = BASE_DIR / "checkpoints"
+CHECKPOINT_PATH = CHECKPOINT_DIR / "coral_model.pth"
+
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+NUM_CLASSES = 4
+NUM_EPOCHS = 10
+BATCH_SIZE = 2
+LEARNING_RATE = 0.005
+NUM_WORKERS = 0
+
+CLASS_MAP = {
     "Healthy Coral": 1,
-    "Bleached Coral": 2,
+    "Bleached disease": 2,
     "Dead Coral": 3
 }
 
-def ensure_dirs():
-    BASE_DIR.mkdir(parents=True, exist_ok=True)
-    CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
-
-    # Dump a dummy CSV if it doesn't exist just so we can show how it's formatted
-    if not CSV_PATH.exists():
-        print(f"Creating dummy annotation file at {CSV_PATH} since none exists...")
-        import json
-        dummy_df = pd.DataFrame([
-            {
-                "image_id": "dummy1.jpg", 
-                # annotations format: [{'x': 100, 'y': 100, 'width': 50, 'height': 50, 'label': 'Healthy Coral'}]
-                "annotations": json.dumps([
-                    {"x": 10, "y": 10, "width": 50, "height": 50, "label": "Healthy Coral"},
-                    {"x": 100, "y": 80, "width": 40, "height": 100, "label": "Bleached Coral"}
-                ])
-            }
-        ])
-        dummy_df.to_csv(CSV_PATH, index=False)
-
-        # Create dummy image
-        dummy_img = np.zeros((720, 1280, 3), dtype=np.uint8)
-        cv2.rectangle(dummy_img, (10,10), (60,60), (0,255,0), -1)
-        cv2.rectangle(dummy_img, (100,80), (140,180), (0,255,255), -1)
-        cv2.imwrite(str(BASE_DIR / "dummy1.jpg"), dummy_img)
+random.seed(42)
+torch.manual_seed(42)
+np.random.seed(42)
 
 
-# ─────────────────────────────────────────────────────────────────────
-# DATASET
-# ─────────────────────────────────────────────────────────────────────
+# ============================================================
+# DATASET DISCOVERY
+# ============================================================
+
+def find_annotation_files():
+    annotation_files = list(
+        DATASET_ROOT.rglob("_annotations.coco.json")
+    )
+
+    splits = {}
+
+    for file in annotation_files:
+        parts = [part.lower() for part in file.parts]
+
+        if "train" in parts:
+            splits["train"] = file
+        elif "valid" in parts or "validation" in parts:
+            splits["valid"] = file
+        elif "test" in parts:
+            splits["test"] = file
+
+    for split in ["train", "valid", "test"]:
+        if split not in splits:
+            raise FileNotFoundError(
+                f"{split} annotations not found inside {DATASET_ROOT}"
+            )
+
+    return splits
+
+
+# ============================================================
+# IMAGE PREPROCESSING
+# ============================================================
+
+def apply_clahe(image):
+    lab = cv2.cvtColor(image, cv2.COLOR_RGB2LAB)
+
+    l_channel, a_channel, b_channel = cv2.split(lab)
+
+    clahe = cv2.createCLAHE(
+        clipLimit=3.0,
+        tileGridSize=(8, 8)
+    )
+
+    l_channel = clahe.apply(l_channel)
+
+    enhanced = cv2.merge(
+        (l_channel, a_channel, b_channel)
+    )
+
+    return cv2.cvtColor(enhanced, cv2.COLOR_LAB2RGB)
+
+
+# ============================================================
+# COCO DATASET
+# ============================================================
+
 class CoralDataset(Dataset):
-    def __init__(self, df, transforms=None):
-        self.df = df
-        self.transforms = transforms
 
-    def can_augment(self, boxes):
-        if len(boxes) == 0:
-            return False
-        box_outside_image = ((boxes[:, 0] < 0).any() or (boxes[:, 1] < 0).any() 
-                             or (boxes[:, 2] > 1280).any() or (boxes[:, 3] > 720).any())
-        return not box_outside_image
+    def __init__(self, annotation_file, augment=False):
 
-    def get_annotations(self, row):
-        # returns boxes in [x_min, y_min, x_max, y_max] and labels in int
-        annots = eval(row['annotations']) if isinstance(row['annotations'], str) else row['annotations']
-        
-        boxes = []
-        labels = []
-        for ann in annots:
-            x = float(ann['x'])
-            y = float(ann['y'])
-            w = float(ann['width'])
-            h = float(ann['height'])
-            label_str = ann.get('label', 'Healthy Coral')
-            
-            boxes.append([x, y, x + w, y + h])
-            labels.append(LABEL_MAP.get(label_str, 1))
-            
-        if len(boxes) == 0:
-            return np.zeros((0,4), dtype=float), np.zeros((0,), dtype=int)
-            
-        return np.array(boxes, dtype=float), np.array(labels, dtype=int)
-    
-    def get_image(self, row):
-        img_path = BASE_DIR / row["image_id"]
-        image = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
-        if image is None:
-            raise FileNotFoundError(f"Cannot find image: {img_path}")
-        image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB).astype(np.float32)
-        image /= 255.0
-        return image
-    
-    def __getitem__(self, i):
-        row = self.df.iloc[i]
-        image = self.get_image(row)
-        boxes, labels = self.get_annotations(row)
-        
-        n_boxes = boxes.shape[0]
-        
-        if n_boxes > 0:
-            area = (boxes[:, 3] - boxes[:, 1]) * (boxes[:, 2] - boxes[:, 0])
-        else:
-            area = np.array([])
-            
-        target = {
-            'boxes': torch.as_tensor(boxes, dtype=torch.float32),
-            'area': torch.as_tensor(area, dtype=torch.float32),
-            'image_id': torch.tensor([i]),
-            'labels': torch.as_tensor(labels, dtype=torch.int64),
-            'iscrowd': torch.zeros((n_boxes,), dtype=torch.int64)            
-        }
+        self.annotation_file = Path(annotation_file)
+        self.image_dir = self.annotation_file.parent
+        self.augment = augment
 
-        if self.transforms and HAS_ALBU and self.can_augment(boxes):
-            sample = {
-                'image': image,
-                'bboxes': target['boxes'],
-                'labels': target['labels']
-            }
-            sample = self.transforms(**sample)
-            image = sample['image']
-            
-            if n_boxes > 0:
-                target['boxes'] = torch.stack(tuple(map(torch.tensor, zip(*sample['bboxes'])))).permute(1, 0)
-        else:
-            # Fallback to simple tensor conversion
-            if HAS_ALBU:
-                image = ToTensorV2(p=1.0)(image=image)['image']
-            else:
-                image = torch.from_numpy(image).permute(2, 0, 1)
+        with open(self.annotation_file, "r", encoding="utf-8") as f:
+            self.data = json.load(f)
 
-        # Handle empty box cases which FasterRCNN dislikes during training by adding dummy background boxes
-        if len(target['boxes']) == 0:
-            target['boxes'] = torch.zeros((0, 4), dtype=torch.float32)
-            target['labels'] = torch.zeros((0,), dtype=torch.int64)
-            
-        return image, target
+        self.images = self.data["images"]
+
+        self.image_annotations = {}
+
+        for annotation in self.data["annotations"]:
+            image_id = annotation["image_id"]
+
+            self.image_annotations.setdefault(
+                image_id, []
+            ).append(annotation)
+
+        self.category_map = {}
+
+        for category in self.data["categories"]:
+            category_name = category["name"]
+
+            if category_name in CLASS_MAP:
+                self.category_map[category["id"]] = (
+                    CLASS_MAP[category_name]
+                )
+
+        for required_class in CLASS_MAP:
+            if required_class not in [
+                c["name"] for c in self.data["categories"]
+            ]:
+                raise ValueError(
+                    f"Required class missing: {required_class}"
+                )
+
+        print(
+            f"{self.annotation_file.parent.name}: "
+            f"{len(self.images)} images loaded"
+        )
 
     def __len__(self):
-        return len(self.df)
+        return len(self.images)
+
+    def get_image_path(self, file_name):
+
+        file_name = Path(file_name)
+
+        candidates = [
+            self.image_dir / file_name,
+            DATASET_ROOT / file_name,
+            self.image_dir / file_name.name
+        ]
+
+        for path in candidates:
+            if path.exists():
+                return path
+
+        raise FileNotFoundError(
+            f"Image not found: {file_name}"
+        )
+
+    def __getitem__(self, index):
+
+        image_info = self.images[index]
+
+        image_path = self.get_image_path(
+            image_info["file_name"]
+        )
+
+        image = cv2.imread(str(image_path))
+
+        if image is None:
+            raise ValueError(f"Cannot read image: {image_path}")
+
+        image = cv2.cvtColor(
+            image, cv2.COLOR_BGR2RGB
+        )
+
+        # Match app.py preprocessing
+        height, width = image.shape[:2]
+
+        scale = min(1.0, 1280 / max(height, width))
+
+        if scale < 1.0:
+            image = cv2.resize(
+                image,
+                (int(width * scale), int(height * scale)),
+                interpolation=cv2.INTER_AREA
+            )
+
+        image = apply_clahe(image)
+
+        new_height, new_width = image.shape[:2]
+
+        boxes = []
+        labels = []
+
+        annotations = self.image_annotations.get(
+            image_info["id"], []
+        )
+
+        for annotation in annotations:
+
+            category_id = annotation["category_id"]
+
+            # Ignore reef, Band disease and White Pox Disease
+            if category_id not in self.category_map:
+                continue
+
+            x, y, box_width, box_height = annotation["bbox"]
+
+            x1 = max(0, x * scale)
+            y1 = max(0, y * scale)
+            x2 = min(new_width, (x + box_width) * scale)
+            y2 = min(new_height, (y + box_height) * scale)
+
+            if x2 <= x1 or y2 <= y1:
+                continue
+
+            boxes.append([x1, y1, x2, y2])
+            labels.append(self.category_map[category_id])
+
+        # Horizontal flip augmentation for training
+        if self.augment and random.random() < 0.5:
+
+            image = cv2.flip(image, 1)
+
+            for box in boxes:
+                old_x1 = box[0]
+                old_x2 = box[2]
+
+                box[0] = new_width - old_x2
+                box[2] = new_width - old_x1
+
+        image = torch.from_numpy(
+            image.copy()
+        ).permute(2, 0, 1).float() / 255.0
+
+        if boxes:
+            boxes = torch.tensor(
+                boxes, dtype=torch.float32
+            )
+            labels = torch.tensor(
+                labels, dtype=torch.int64
+            )
+        else:
+            boxes = torch.zeros((0, 4), dtype=torch.float32)
+            labels = torch.zeros((0,), dtype=torch.int64)
+
+        target = {
+            "boxes": boxes,
+            "labels": labels,
+            "image_id": torch.tensor([index]),
+            "area": (
+                (boxes[:, 2] - boxes[:, 0]) *
+                (boxes[:, 3] - boxes[:, 1])
+            ),
+            "iscrowd": torch.zeros(
+                (len(labels),), dtype=torch.int64
+            )
+        }
+
+        return image, target
 
 
-def get_train_transform():
-    if not HAS_ALBU: return None
-    return A.Compose([
-        A.HorizontalFlip(p=0.5),
-        A.VerticalFlip(p=0.5),
-        A.RandomBrightnessContrast(p=0.2),
-        ToTensorV2(p=1.0)
-    ], bbox_params={'format': 'pascal_voc', 'label_fields': ['labels']})
+# ============================================================
+# MODEL
+# ============================================================
+
+def get_model():
+
+    model = fasterrcnn_mobilenet_v3_large_fpn(
+        weights=FasterRCNN_MobileNet_V3_Large_FPN_Weights.DEFAULT
+    )
+
+    in_features = (
+        model.roi_heads.box_predictor.cls_score.in_features
+    )
+
+    model.roi_heads.box_predictor = FastRCNNPredictor(
+        in_features,
+        NUM_CLASSES
+    )
+
+    return model.to(DEVICE)
 
 
-# ─────────────────────────────────────────────────────────────────────
-# MODEL & TRAINING
-# ─────────────────────────────────────────────────────────────────────
-def get_model(num_classes):
-    model = fasterrcnn_resnet50_fpn(weights=FasterRCNN_ResNet50_FPN_Weights.DEFAULT)
-    in_features = model.roi_heads.box_predictor.cls_score.in_features
-    # Replace the pre-trained head with a new one
-    model.roi_heads.box_predictor = FastRCNNPredictor(in_features, num_classes)
-    model.to(DEVICE)
-    return model
+# ============================================================
+# DATALOADER
+# ============================================================
 
 def collate_fn(batch):
     return tuple(zip(*batch))
 
+
+def calculate_loss(model, loader):
+
+    model.train()
+
+    total_loss = 0.0
+
+    with torch.no_grad():
+
+        for images, targets in loader:
+
+            images = [
+                image.to(DEVICE) for image in images
+            ]
+
+            targets = [
+                {
+                    key: value.to(DEVICE)
+                    for key, value in target.items()
+                }
+                for target in targets
+            ]
+
+            loss_dict = model(images, targets)
+
+            total_loss += sum(
+                loss.item() for loss in loss_dict.values()
+            )
+
+    return total_loss / max(len(loader), 1)
+
+
+# ============================================================
+# TRAINING
+# ============================================================
+
 def train_model():
-    print(f"Loading data from {CSV_PATH}...")
-    df = pd.read_csv(CSV_PATH)
-    
-    # Simple split (90% train, 10% val)
-    df = df.sample(frac=1, random_state=42).reset_index(drop=True)
-    split_idx = max(int(len(df) * 0.9), 1)
-    df_train = df.iloc[:split_idx]
-    df_val = df.iloc[split_idx:] if len(df) > 1 else df_train
-    
-    ds_train = CoralDataset(df_train, get_train_transform())
-    
-    dl_train = DataLoader(
-        ds_train, batch_size=BATCH_SIZE, shuffle=True, 
-        num_workers=0, collate_fn=collate_fn
+
+    CHECKPOINT_DIR.mkdir(
+        parents=True, exist_ok=True
     )
 
-    model = get_model(num_classes=len(LABEL_MAP))
-    params = [p for p in model.parameters() if p.requires_grad]
-    optimizer = torch.optim.SGD(params, lr=0.005, momentum=0.9, weight_decay=0.0005)
-    
-    print(f"Starting training on {DEVICE} for {NUM_EPOCHS} epochs...")
-    
+    split_files = find_annotation_files()
+
+    train_dataset = CoralDataset(
+        split_files["train"], augment=True
+    )
+
+    valid_dataset = CoralDataset(
+        split_files["valid"], augment=False
+    )
+
+    test_dataset = CoralDataset(
+        split_files["test"], augment=False
+    )
+
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=BATCH_SIZE,
+        shuffle=True,
+        num_workers=NUM_WORKERS,
+        collate_fn=collate_fn
+    )
+
+    valid_loader = DataLoader(
+        valid_dataset,
+        batch_size=BATCH_SIZE,
+        shuffle=False,
+        num_workers=NUM_WORKERS,
+        collate_fn=collate_fn
+    )
+
+    test_loader = DataLoader(
+        test_dataset,
+        batch_size=BATCH_SIZE,
+        shuffle=False,
+        num_workers=NUM_WORKERS,
+        collate_fn=collate_fn
+    )
+
+    model = get_model()
+
+    optimizer = torch.optim.SGD(
+        [p for p in model.parameters() if p.requires_grad],
+        lr=LEARNING_RATE,
+        momentum=0.9,
+        weight_decay=0.0005
+    )
+
+    print("\nDevice:", DEVICE)
+    print("Training images:", len(train_dataset))
+    print("Validation images:", len(valid_dataset))
+    print("Test images:", len(test_dataset))
+
+    best_valid_loss = float("inf")
+
     for epoch in range(NUM_EPOCHS):
-        time_start = time.time()
+
         model.train()
-        loss_accum = 0
-        
-        for batch_idx, (images, targets) in enumerate(dl_train, 1):
-            images = list(image.to(DEVICE) for image in images)
-            targets = [{k: v.to(DEVICE) for k, v in t.items()} for t in targets]
 
-            # Forward pass
+        start_time = time.time()
+        total_train_loss = 0.0
+
+        for images, targets in train_loader:
+
+            images = [
+                image.to(DEVICE) for image in images
+            ]
+
+            targets = [
+                {
+                    key: value.to(DEVICE)
+                    for key, value in target.items()
+                }
+                for target in targets
+            ]
+
             loss_dict = model(images, targets)
-            losses = sum(loss for loss in loss_dict.values())
-            loss_value = losses.item()
-            loss_accum += loss_value
 
-            # Backward pass
+            losses = sum(loss for loss in loss_dict.values())
+
             optimizer.zero_grad()
             losses.backward()
             optimizer.step()
-            
-        train_loss = loss_accum / len(dl_train)
-        elapsed = time.time() - time_start
-        
-        # Save exact checkpoint required by app.py
-        chk_name = CHECKPOINT_DIR / 'coral_model.pth'
-        torch.save(model.state_dict(), str(chk_name))
-        
-        print(f"[Epoch {epoch+1:2d} / {NUM_EPOCHS:2d}] Train loss: {train_loss:.4f} "
-              f"[{elapsed:.1f}s] -> Saved to {chk_name}")
 
-    print("\nTraining Complete! Checkpoint saved as `checkpoints/coral_model.pth`.")
-    print("EcoReef-Net `app.py` will automatically load these weights if started.")
+            total_train_loss += losses.item()
+
+        train_loss = (
+            total_train_loss / max(len(train_loader), 1)
+        )
+
+        valid_loss = calculate_loss(
+            model, valid_loader
+        )
+
+        elapsed = time.time() - start_time
+
+        print(
+            f"\nEpoch {epoch + 1}/{NUM_EPOCHS}"
+            f"\nTrain Loss: {train_loss:.4f}"
+            f"\nValidation Loss: {valid_loss:.4f}"
+            f"\nTime: {elapsed:.1f}s"
+        )
+
+        if valid_loss < best_valid_loss:
+
+            best_valid_loss = valid_loss
+
+            torch.save(
+                model.state_dict(),
+                CHECKPOINT_PATH
+            )
+
+            print("Best model checkpoint saved.")
+
+    # Load best validation checkpoint for test evaluation
+    if not CHECKPOINT_PATH.exists():
+        raise RuntimeError("Training checkpoint was not created.")
+
+    model.load_state_dict(
+        torch.load(
+            CHECKPOINT_PATH,
+            map_location=DEVICE,
+            weights_only=True
+        )
+    )
+
+    test_loss = calculate_loss(
+        model, test_loader
+    )
+
+    print("\nTraining completed.")
+    print("Best validation loss:", best_valid_loss)
+    print("Test loss:", test_loss)
+    print("Checkpoint:", CHECKPOINT_PATH)
 
 
-if __name__ == '__main__':
-    ensure_dirs()
+# ============================================================
+# MAIN
+# ============================================================
+
+if __name__ == "__main__":
+
+    print("EcoReef-Net Training")
+    print("====================")
+
     train_model()
