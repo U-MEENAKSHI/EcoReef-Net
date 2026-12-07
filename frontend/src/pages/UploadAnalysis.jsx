@@ -4,7 +4,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { UploadCloud, Image as ImageIcon, CheckCircle, Database } from 'lucide-react';
 import axios from 'axios';
 
-const API_BASE = '/api';
+const API_BASE = import.meta.env.VITE_API_URL || '/api';
 
 const UploadAnalysis = () => {
   const [file, setFile] = useState(null);
