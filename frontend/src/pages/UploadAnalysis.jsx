@@ -66,22 +66,23 @@ const UploadAnalysis = () => {
       // NOTE: Do NOT set Content-Type manually for FormData.
       // axios auto-sets 'multipart/form-data; boundary=...' with the correct boundary.
       // Manually setting it strips the boundary, causing Flask to reject the request.
-      const response = await axios.post(
-        `${API_BASE}/process-collection`,
-        formData,
-        {
-          timeout: 120000,
-        }
-      );
+      const response = await fetch(`${API_BASE}/process-collection`, {
+        method: 'POST',
+        body: formData,
+      });
+      if (!response.ok) {
+        throw new Error(`Request failed with status code ${response.status}`);
+      }
+      const data = await response.json();
 
-      console.log("RESULT FROM FLASK:", response.data);
+      console.log("RESULT FROM FLASK:", data);
 
-      if (!response.data || !response.data.results) {
+      if (!data || !data.results) {
         throw new Error("Invalid response received from Flask");
       }
 
       setProcessStep(3);
-      setResults(response.data);
+      setResults(data);
 
     } catch (error) {
       console.error("Processing error:", error);
