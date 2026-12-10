@@ -12,6 +12,10 @@
     },
     "rewrites": [
         {
+            "source": "/flask/:path*",
+            "destination": "https://meenaface-ecoreef-net-backend.hf.space/flask/:path*"
+        },
+        {
             "source": "/((?!api/).*)",
             "destination": "/index.html"
         }
