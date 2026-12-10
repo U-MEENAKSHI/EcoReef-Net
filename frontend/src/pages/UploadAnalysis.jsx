@@ -4,7 +4,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { UploadCloud, Image as ImageIcon, CheckCircle, Database } from 'lucide-react';
 import axios from 'axios';
 
-const API_BASE = import.meta.env.VITE_API_URL || '/api';
+const API_BASE = (import.meta.env.VITE_API_URL || '/api').replace(/\/+$/, '');
 
 const UploadAnalysis = () => {
   const [file, setFile] = useState(null);
@@ -70,10 +70,19 @@ const UploadAnalysis = () => {
         method: 'POST',
         body: formData,
       });
-      if (!response.ok) {
-        throw new Error(`Request failed with status code ${response.status}`);
+
+      const rawText = await response.text();
+      let data = null;
+      try {
+        data = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        data = null;
       }
-      const data = await response.json();
+
+      if (!response.ok) {
+        const detail = data?.error || data?.message || rawText?.slice(0, 200) || `HTTP ${response.status}`;
+        throw new Error(`Request failed with status code ${response.status}: ${detail}`);
+      }
 
       console.log("RESULT FROM FLASK:", data);
 
@@ -87,16 +96,12 @@ const UploadAnalysis = () => {
     } catch (error) {
       console.error("Processing error:", error);
       console.error("Error message:", error.message);
-      console.error("Error response:", error.response?.data);
-      console.error("Error status:", error.response?.status);
 
-      let userMessage = error.message;
-      if (error.code === 'ECONNREFUSED' || error.message?.includes('Network Error')) {
-        userMessage = 'Cannot connect to the Flask backend. Make sure it is running on port 5000.';
-      } else if (error.response?.data?.error) {
-        userMessage = error.response.data.error;
-      } else if (error.code === 'ECONNABORTED') {
-        userMessage = 'Request timed out. Try uploading fewer or smaller images.';
+      let userMessage = error.message || 'Unknown error occurred.';
+      if (error.message?.includes('503')) {
+        userMessage = 'Hugging Face Space returned 503 (Service Unavailable). Wait for the Space status to show Running/ready or retry with fewer images.';
+      } else if (error.name === 'TypeError' && error.message?.includes('Failed to fetch')) {
+        userMessage = `Network error reaching ${API_BASE}/process-collection. Check CORS or Space availability.`;
       }
 
       alert(`Error processing image collection.\n\n${userMessage}`);

@@ -9,5 +9,11 @@
             "root": "frontend",
             "framework": "vite"
         }
-    }
+    },
+    "rewrites": [
+        {
+            "source": "/((?!api/).*)",
+            "destination": "/index.html"
+        }
+    ]
 }
