@@ -1,7 +1,15 @@
 {
     "$schema": "https://openapi.vercel.sh/vercel.json",
-    "buildCommand": "cd frontend && npm install && npm run build",
-    "outputDirectory": "frontend/dist",
+    "services": {
+        "app": {
+            "root": ".",
+            "framework": "flask"
+        },
+        "frontend": {
+            "root": "frontend",
+            "framework": "vite"
+        }
+    },
     "rewrites": [
         {
             "source": "/flask/:path*",
