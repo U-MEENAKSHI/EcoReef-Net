@@ -51,25 +51,36 @@ const UploadAnalysis = () => {
     setIsProcessing(true);
     setProcessStep(1);
 
-    const formData = new FormData();
-
-    selectedFiles.forEach((selectedFile) => {
-      formData.append('images', selectedFile);
-    });
+    const readFileAsDataUrl = (selectedFile) =>
+      new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = reject;
+        reader.readAsDataURL(selectedFile);
+      });
 
     try {
       setTimeout(() => setProcessStep(2), 1500);
 
+      const encodedImages = await Promise.all(
+        selectedFiles.map(async (selectedFile) => ({
+          name: selectedFile.name,
+          type: selectedFile.type,
+          data: await readFileAsDataUrl(selectedFile),
+        }))
+      );
+
       console.log("Sending images to Flask...");
       console.log("Number of images:", selectedFiles.length);
 
-      // NOTE: Do NOT set Content-Type manually for FormData.
-      // axios auto-sets 'multipart/form-data; boundary=...' with the correct boundary.
-      // Manually setting it strips the boundary, causing Flask to reject the request.
       const response = await fetch(`${API_BASE}/process-collection`, {
         method: 'POST',
-        body: formData,
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ images: encodedImages }),
       });
+
 
       const rawText = await response.text();
       let data = null;
