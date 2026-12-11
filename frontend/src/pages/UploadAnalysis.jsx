@@ -73,13 +73,14 @@ const UploadAnalysis = () => {
       console.log("Sending images to Flask...");
       console.log("Number of images:", selectedFiles.length);
 
-      const response = await fetch(`${API_BASE}/process-collection`, {
-        method: 'POST',
+      const response = await fetch("/flask/process-collection", {
+        method: "POST",
         headers: {
-          'Content-Type': 'application/json',
+          "Content-Type": "application/json",
         },
-        body: JSON.stringify({ images: encodedImages }),
+        body: JSON.stringify({ images: base64Images }),
       });
+
 
 
       const rawText = await response.text();
