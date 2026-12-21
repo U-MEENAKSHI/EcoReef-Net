@@ -3,8 +3,10 @@ import { useDropzone } from 'react-dropzone';
 import { motion, AnimatePresence } from 'framer-motion';
 import { UploadCloud, Image as ImageIcon, CheckCircle, Database } from 'lucide-react';
 import axios from 'axios';
+import { Client } from '@gradio/client';
 
 const API_BASE = (import.meta.env.VITE_API_URL || '/flask').replace(/\/+$/, '');
+const HF_SPACE_ID = import.meta.env.VITE_HF_SPACE || 'meenaface/ecoreef-net-backend';
 
 const UploadAnalysis = () => {
   const [file, setFile] = useState(null);
@@ -27,8 +29,8 @@ const UploadAnalysis = () => {
   }, [previewUrl]);
 
   const onDrop = useCallback((acceptedFiles) => {
-    console.log("Selected files:", acceptedFiles);
-    console.log("Number of files:", acceptedFiles.length);
+    console.log('Selected files:', acceptedFiles);
+    console.log('Number of files:', acceptedFiles.length);
 
     if (acceptedFiles && acceptedFiles.length > 0) {
       setSelectedFiles(acceptedFiles);
@@ -82,49 +84,35 @@ const UploadAnalysis = () => {
         }))
       );
 
-      console.log("Sending images to Flask...");
-      console.log("Number of images:", selectedFiles.length);
+      console.log('Sending images to Gradio Space:', HF_SPACE_ID);
+      console.log('Number of images:', selectedFiles.length);
 
-      const response = await fetch(`${API_BASE}/process-collection`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ images: encodedImages }),
+      const client = await Client.connect(HF_SPACE_ID);
+      const result = await client.predict('/process_collection', {
+        payload_json: JSON.stringify({ images: encodedImages }),
       });
 
-      const rawText = await response.text();
-      let data = null;
-      try {
-        data = rawText ? JSON.parse(rawText) : null;
-      } catch {
-        data = null;
-      }
+      const rawOutput = result?.data?.[0];
+      const data = typeof rawOutput === 'string' ? JSON.parse(rawOutput) : rawOutput;
 
-      if (!response.ok) {
-        const detail =
-          data?.error || data?.message || rawText?.slice(0, 200) || `HTTP ${response.status}`;
-        throw new Error(`Request failed with status code ${response.status}: ${detail}`);
-      }
-
-      console.log("RESULT FROM FLASK:", data);
+      console.log('RESULT FROM GRADIO:', data);
 
       if (!data || !Array.isArray(data.results)) {
-        throw new Error("Invalid response received from Flask");
+        throw new Error('Invalid response received from Gradio Space');
       }
 
       setProcessStep(3);
       setResults(data);
     } catch (error) {
-      console.error("Processing error:", error);
-      console.error("Error message:", error.message);
+      console.error('Processing error:', error);
+      console.error('Error message:', error.message);
 
       let userMessage = error.message || 'Unknown error occurred.';
       if (error.message?.includes('503')) {
         userMessage =
           'Hugging Face Space returned 503 (Service Unavailable). Wait for the Space status to show Running/ready or retry with fewer images.';
       } else if (error.name === 'TypeError' && error.message?.includes('Failed to fetch')) {
-        userMessage = `Network error reaching ${API_BASE}/process-collection. Check CORS or Space availability.`;
+        userMessage = `Network error reaching ${HF_SPACE_ID}. Check Space status or CORS.`;
       }
 
       alert(`Error processing image collection.\n\n${userMessage}`);
@@ -170,9 +158,9 @@ const UploadAnalysis = () => {
       }
 
       const payload = {
-        imageId: "IMG-" + Date.now(),
+        imageId: 'IMG-' + Date.now(),
         timestamp: new Date().toISOString(),
-        totalImages: results.total_images,
+        totalImages: results.total_images ?? imageResults.length,
         counts: {
           healthy,
           bleached,
