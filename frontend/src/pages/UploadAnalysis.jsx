@@ -98,7 +98,7 @@ const UploadAnalysis = () => {
       console.log('RESULT FROM GRADIO:', data);
 
       if (!data || !Array.isArray(data.results)) {
-        throw new Error('Invalid response received from Gradio Space');
+        throw new Error(data?.error || 'Invalid response received from Gradio Space');
       }
 
       setProcessStep(3);

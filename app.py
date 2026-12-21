@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import base64
 import datetime
+import json
 import os
 import time
 import uuid
@@ -26,13 +27,34 @@ from pathlib import Path
 from typing import List, Tuple
 
 import cv2
-import gradio as gr
 import numpy as np
-import spaces
 from dotenv import load_dotenv
 from flask import Flask, jsonify, render_template, request
 from PIL import Image
 from pymongo import MongoClient
+
+try:
+    import spaces  # Must be imported before torch on Hugging Face ZeroGPU
+    SPACES_AVAILABLE = True
+except ImportError:
+    spaces = None
+    SPACES_AVAILABLE = False
+
+# Prevent Gradio 5/6 Node SSR server from claiming port 7860 before uvicorn binds it.
+os.environ["GRADIO_SSR_MODE"] = "false"
+
+try:
+    import gradio as gr
+    GRADIO_AVAILABLE = True
+except ImportError:
+    gr = None
+    GRADIO_AVAILABLE = False
+
+
+def _gpu_decorator(duration: int = 60):
+    if SPACES_AVAILABLE:
+        return spaces.GPU(duration=duration)
+    return lambda fn: fn
 
 load_dotenv()
 
@@ -76,7 +98,7 @@ def add_cors_headers(response):
 app.config["MAX_CONTENT_LENGTH"] = 128 * 1024 * 1024  # 128 MB upload cap
 
 # MongoDB Setup
-mongo_uri = os.getenv("MONGO_URI")
+mongo_uri = os.getenv("MONGO_URI") or os.getenv("MONGODB_URI")
 mongo_client = None
 records_collection = None
 
@@ -168,8 +190,12 @@ def _get_rcnn_model(device: torch.device):
         model = fasterrcnn_mobilenet_v3_large_fpn(
             weights=FasterRCNN_MobileNet_V3_Large_FPN_Weights.DEFAULT,
         )
-        checkpoint_path = Path("checkpoints/coral_model.pth")
-        if checkpoint_path.exists():
+        checkpoint_candidates = [
+            Path("checkpoints/coral_model.pth"),
+            Path("coral_model.pth"),
+        ]
+        checkpoint_path = next((p for p in checkpoint_candidates if p.exists()), None)
+        if checkpoint_path is not None:
             try:
                 from torchvision.models.detection.faster_rcnn import FastRCNNPredictor
 
@@ -192,7 +218,7 @@ def _get_rcnn_model(device: torch.device):
     return _RCNN_MODEL, _RCNN_IS_FINETUNED
 
 
-@spaces.GPU(duration=60)
+@_gpu_decorator(duration=60)
 def _run_rcnn_gpu(rgb_image: np.ndarray, confidence_threshold: float = 0.70) -> List[dict]:
     run_device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model, is_finetuned = _get_rcnn_model(run_device)
@@ -573,35 +599,64 @@ def process():
         return jsonify({"error": str(e)}), 400
 
 
+def _parse_collection_payload(payload: dict) -> Tuple[dict, int]:
+    image_items = []
+    for idx, item in enumerate(payload.get("images") or []):
+        if isinstance(item, dict):
+            data_url = item.get("data", "")
+            name = item.get("name", f"image_{idx}")
+        else:
+            data_url = str(item)
+            name = f"image_{idx}"
+
+        if not data_url:
+            continue
+
+        b64_part = data_url.split(",", 1)[1] if "," in data_url else data_url
+        try:
+            raw_bytes = base64.b64decode(b64_part)
+        except Exception as e:
+            print(f"Error decoding {name}: {e}")
+            continue
+        image_items.append((name, np.frombuffer(raw_bytes, dtype=np.uint8)))
+
+    if not image_items:
+        return {"error": "No images uploaded"}, 400
+
+    results = []
+    for name, file_bytes in image_items:
+        try:
+            payload_result = process_image_pipeline(file_bytes)
+            results.append(payload_result)
+        except Exception as e:
+            print(f"Error processing {name}: {e}")
+            continue
+
+    return (
+        {
+            "total_images": len(results),
+            "results": results,
+        },
+        200,
+    )
+
+
 @app.route("/flask/process-collection", methods=["POST", "OPTIONS"])
 @app.route("/process-collection", methods=["POST", "OPTIONS"])
 def process_collection():
     if request.method == "OPTIONS":
         return "", 200
 
-    image_items = []
-
     if request.is_json:
         payload = request.get_json(silent=True) or {}
-        for idx, item in enumerate(payload.get("images") or []):
-            if isinstance(item, dict):
-                data_url = item.get("data", "")
-                name = item.get("name", f"image_{idx}")
-            else:
-                data_url = str(item)
-                name = f"image_{idx}"
+        body, status = _parse_collection_payload(payload)
+        return jsonify(body), status
 
-            if not data_url:
-                continue
-
-            b64_part = data_url.split(",", 1)[1] if "," in data_url else data_url
-            raw_bytes = base64.b64decode(b64_part)
-            image_items.append((name, np.frombuffer(raw_bytes, dtype=np.uint8)))
-    else:
-        for file in request.files.getlist("images"):
-            if file.filename == "":
-                continue
-            image_items.append((file.filename, np.frombuffer(file.read(), np.uint8)))
+    image_items = []
+    for file in request.files.getlist("images"):
+        if file.filename == "":
+            continue
+        image_items.append((file.filename, np.frombuffer(file.read(), np.uint8)))
 
     if not image_items:
         return jsonify({"error": "No images uploaded"}), 400
@@ -623,6 +678,7 @@ def process_collection():
     )
 
 
+@app.route("/flask/api/save", methods=["POST", "OPTIONS"])
 @app.route("/api/save", methods=["POST", "OPTIONS"])
 def save_record():
     if request.method == "OPTIONS":
@@ -653,6 +709,7 @@ def save_record():
         return jsonify({"error": str(e)}), 500
 
 
+@app.route("/flask/api/records", methods=["GET", "OPTIONS"])
 @app.route("/api/records", methods=["GET", "OPTIONS"])
 def get_records():
     if request.method == "OPTIONS":
@@ -682,29 +739,143 @@ if __name__ == "__main__":
     print("  http://127.0.0.1:5000")
     print("=" * 60)
 
-    @spaces.GPU(duration=60)
-    def _zerogpu_health_check(x: str) -> str:
-        return f"GPU ready: {x}"
+    if GRADIO_AVAILABLE:
+        import uvicorn
+        from fastapi import FastAPI, Request as FastAPIRequest
+        from fastapi.middleware.cors import CORSMiddleware
+        from fastapi.responses import JSONResponse, Response as FastAPIResponse
 
-    with gr.Blocks() as _zerogpu_demo:
-        _inp = gr.Textbox(value="EcoReef-Net")
-        _out = gr.Textbox()
-        gr.Button("Check GPU").click(_zerogpu_health_check, inputs=_inp, outputs=_out)
+        @_gpu_decorator(duration=60)
+        def _zerogpu_health_check(x: str) -> str:
+            return f"GPU ready: {x}"
 
-        from fastapi import Request as FastAPIRequest
-    from fastapi.responses import Response as FastAPIResponse
-    from starlette.middleware.wsgi import WSGIMiddleware
-    import httpx
+        def _gradio_process_collection(payload_json: str) -> str:
+            try:
+                payload = json.loads(payload_json) if payload_json else {}
+                body, _ = _parse_collection_payload(payload)
+                return json.dumps(body)
+            except Exception as exc:
+                return json.dumps({"error": str(exc)})
 
-    _zerogpu_demo.app.mount("/flask", WSGIMiddleware(app))
+        with gr.Blocks() as _zerogpu_demo:
+            _inp = gr.Textbox(value="EcoReef-Net")
+            _out = gr.Textbox()
+            gr.Button("Check GPU").click(_zerogpu_health_check, inputs=_inp, outputs=_out)
 
-    @_zerogpu_demo.app.api_route("/flask/process-collection", methods=["POST", "OPTIONS"])
-    async def _hf_process_collection(req: FastAPIRequest):
-        if req.method == "OPTIONS":
-            return FastAPIResponse(status_code=200, headers={"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "POST, OPTIONS", "Access-Control-Allow-Headers": "Content-Type"})
-        body = await req.body()
-        async with httpx.AsyncClient(timeout=120.0) as client:
-            r = await client.post("http://127.0.0.1:7860/flask/process-collection", content=body, headers={"Content-Type": req.headers.get("content-type", "application/json")})
-        return FastAPIResponse(content=r.content, status_code=r.status_code, media_type=r.headers.get("content-type", "application/json"), headers={"Access-Control-Allow-Origin": "*"})
+            _col_inp = gr.Textbox(label="payload_json")
+            _col_out = gr.Textbox(label="result_json")
+            gr.Button("Process Collection").click(
+                fn=_gradio_process_collection,
+                inputs=_col_inp,
+                outputs=_col_out,
+                api_name="process_collection",
+            )
 
-    _zerogpu_demo.launch(server_name="0.0.0.0", server_port=7860, share=False)
+        cors_headers = {
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization",
+        }
+
+        hf_app = FastAPI()
+        hf_app.add_middleware(
+            CORSMiddleware,
+            allow_origins=["*"],
+            allow_credentials=False,
+            allow_methods=["*"],
+            allow_headers=["*"],
+        )
+
+        @hf_app.api_route("/flask/health", methods=["GET", "OPTIONS"])
+        @hf_app.api_route("/health", methods=["GET", "OPTIONS"])
+        async def hf_health(req: FastAPIRequest):
+            if req.method == "OPTIONS":
+                return FastAPIResponse(status_code=200, headers=cors_headers)
+            return JSONResponse(
+                content={"status": "ok", "model": MODEL_NAME, "device": DEVICE},
+                headers=cors_headers,
+            )
+
+        @hf_app.api_route("/flask/process-collection", methods=["POST", "OPTIONS"])
+        @hf_app.api_route("/process-collection", methods=["POST", "OPTIONS"])
+        async def hf_process_collection(req: FastAPIRequest):
+            if req.method == "OPTIONS":
+                return FastAPIResponse(status_code=200, headers=cors_headers)
+            try:
+                raw = await req.body()
+                payload = json.loads(raw.decode("utf-8")) if raw else {}
+                body, code = _parse_collection_payload(payload)
+                return JSONResponse(content=body, status_code=code, headers=cors_headers)
+            except Exception as exc:
+                return JSONResponse(
+                    content={"error": str(exc)}, status_code=500, headers=cors_headers
+                )
+
+        @hf_app.api_route("/flask/api/save", methods=["POST", "OPTIONS"])
+        @hf_app.api_route("/api/save", methods=["POST", "OPTIONS"])
+        async def hf_save_record(req: FastAPIRequest):
+            if req.method == "OPTIONS":
+                return FastAPIResponse(status_code=200, headers=cors_headers)
+            if mongo_client is None or records_collection is None:
+                return JSONResponse(
+                    content={"error": "MongoDB is not connected."},
+                    status_code=503,
+                    headers=cors_headers,
+                )
+            try:
+                raw = await req.body()
+                data = json.loads(raw.decode("utf-8")) if raw else {}
+                if not data:
+                    return JSONResponse(
+                        content={"error": "No JSON payload provided."},
+                        status_code=400,
+                        headers=cors_headers,
+                    )
+                record = {
+                    "imageId": data.get("imageId", str(uuid.uuid4())),
+                    "timestamp": data.get(
+                        "timestamp", datetime.datetime.now(datetime.timezone.utc).isoformat()
+                    ),
+                    "counts": data.get("counts", {}),
+                    "riskScore": data.get("riskScore", 0),
+                    "riskLevel": data.get("riskLevel", "Unknown"),
+                    "imageUrl": data.get("imageUrl", ""),
+                }
+                inserted = records_collection.insert_one(record)
+                return JSONResponse(
+                    content={"success": True, "id": str(inserted.inserted_id)},
+                    headers=cors_headers,
+                )
+            except Exception as exc:
+                return JSONResponse(
+                    content={"error": str(exc)}, status_code=500, headers=cors_headers
+                )
+
+        @hf_app.api_route("/flask/api/records", methods=["GET", "OPTIONS"])
+        @hf_app.api_route("/api/records", methods=["GET", "OPTIONS"])
+        async def hf_get_records(req: FastAPIRequest):
+            if req.method == "OPTIONS":
+                return FastAPIResponse(status_code=200, headers=cors_headers)
+            if mongo_client is None or records_collection is None:
+                return JSONResponse(
+                    content={"error": "MongoDB is not connected.", "records": []},
+                    status_code=503,
+                    headers=cors_headers,
+                )
+            try:
+                docs = list(records_collection.find().sort("timestamp", -1).limit(100))
+                for doc in docs:
+                    doc["_id"] = str(doc["_id"])
+                    doc.pop("imageUrl", None)
+                return JSONResponse(content={"records": docs}, headers=cors_headers)
+            except Exception as exc:
+                return JSONResponse(
+                    content={"error": str(exc)}, status_code=500, headers=cors_headers
+                )
+
+        hf_port = int(os.getenv("PORT") or os.getenv("GRADIO_SERVER_PORT") or "7860")
+        print(f"  Listening on http://0.0.0.0:{hf_port}")
+        hf_app = gr.mount_gradio_app(hf_app, _zerogpu_demo, path="/", ssr_mode=False)
+        uvicorn.run(hf_app, host="0.0.0.0", port=hf_port)
+    else:
+        app.run(host="0.0.0.0", port=5000, debug=True)

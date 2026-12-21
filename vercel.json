@@ -6,7 +6,11 @@
             "destination": "https://meenaface-ecoreef-net-backend.hf.space/flask/:path*"
         },
         {
-            "source": "/((?!api/).*)",
+            "source": "/api/:path*",
+            "destination": "https://meenaface-ecoreef-net-backend.hf.space/api/:path*"
+        },
+        {
+            "source": "/((?!api/|flask/).*)",
             "destination": "/index.html"
         }
     ]
