@@ -4,7 +4,7 @@ import { PieChart, Pie, Cell, BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveCo
 import { Calendar, MapPin, Activity, Download, RefreshCcw } from 'lucide-react';
 import axios from 'axios';
 
-const API_BASE = '/api';
+const API_BASE = (import.meta.env.VITE_API_URL || '/flask').replace(/\/+$/, '');
 
 const Dashboard = () => {
   const [records, setRecords] = useState([]);
@@ -18,14 +18,14 @@ const Dashboard = () => {
   const fetchRecords = async () => {
     setLoading(true);
     try {
-      const response = await axios.get(`${API_BASE}/records`);
+      const response = await axios.get(`${API_BASE}/api/records`);
       setRecords(response.data.records || []);
     } catch (error) {
       console.error('Failed to fetch records:', error);
       // Fallback local mock data for demo if API fails
       setRecords([
-        { _id: '1', imageId: 'IMG-001', timestamp: new Date(Date.now() - 86400000).toISOString(), counts: { healthy: 12, bleached: 4, dead: 1 }, riskLevel: 'Low Risk', riskScore: 0.17 },
-        { _id: '2', imageId: 'IMG-002', timestamp: new Date(Date.now() - 186400000).toISOString(), counts: { healthy: 5, bleached: 20, dead: 8 }, riskLevel: 'Critical Risk', riskScore: 0.54 },
+        { _id: '1', imageId: 'IMG-001', timestamp: new Date(Date.now() - 86400000).toISOString(), counts: { healthy: 12, bleached: 4, dead: 1 }, riskLevel: 'Low Risk', riskScore: 0.176 },
+        { _id: '2', imageId: 'IMG-002', timestamp: new Date(Date.now() - 186400000).toISOString(), counts: { healthy: 5, bleached: 20, dead: 8 }, riskLevel: 'Moderate Risk', riskScore: 0.545 },
       ]);
     } finally {
       setLoading(false);

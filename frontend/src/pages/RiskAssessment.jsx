@@ -3,37 +3,50 @@ import { motion } from 'framer-motion';
 import { AlertTriangle, ShieldCheck, ThermometerSun, Leaf, RefreshCcw } from 'lucide-react';
 import axios from 'axios';
 
-const RiskAssessment = () => {  
+const API_BASE = (import.meta.env.VITE_API_URL || '/flask').replace(/\/+$/, '');
+
+const RiskAssessment = () => {
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(null);
   const [riskScore, setRiskScore] = useState(0);
-  const [riskLevel, setRiskLevel] = useState('Low Risk');
+  const [riskLevel, setRiskLevel] = useState('No Data');
+  const [totals, setTotals] = useState({ healthy: 0, bleached: 0, dead: 0, total: 0, records: 0 });
 
   useEffect(() => {
     const fetchRecords = async () => {
+      setError(null);
       try {
-        const response = await axios.get('/api/records');
-        const records = response.data.records || [];
-        
+        const response = await axios.get(`${API_BASE}/api/records`);
+        const records = Array.isArray(response.data?.records) ? response.data.records : [];
+
         let healthy = 0;
         let bleached = 0;
         let dead = 0;
-        
-        records.forEach(r => {
-          healthy += (r.counts?.healthy || 0);
-          bleached += (r.counts?.bleached || 0);
-          dead += (r.counts?.dead || 0);
+
+        records.forEach((r) => {
+          healthy += Number(r.counts?.healthy ?? r.counts?.['Healthy Coral'] ?? 0) || 0;
+          bleached += Number(r.counts?.bleached ?? r.counts?.['Bleached Coral'] ?? 0) || 0;
+          dead += Number(r.counts?.dead ?? r.counts?.['Dead Coral'] ?? 0) || 0;
         });
-        
+
         const total = healthy + bleached + dead;
+        setTotals({ healthy, bleached, dead, total, records: records.length });
+
         if (total > 0) {
-          const score = ((bleached * 0.5) + (dead * 1.0)) / total;
+          const score = Math.min(1, Math.max(0, (bleached * 0.5 + dead * 1.0) / total));
           setRiskScore(score);
           if (score > 0.6) setRiskLevel('Critical Risk');
           else if (score > 0.3) setRiskLevel('Moderate Risk');
           else setRiskLevel('Low Risk');
+        } else {
+          setRiskScore(0);
+          setRiskLevel('No Data');
         }
-      } catch (error) {
-        console.error('Failed to fetch records:', error);
+      } catch (err) {
+        console.error('Failed to fetch records:', err);
+        setError(err.response?.data?.error || err.message || 'Unable to load records from backend.');
+        setRiskScore(0);
+        setRiskLevel('Unavailable');
       } finally {
         setLoading(false);
       }
@@ -42,6 +55,14 @@ const RiskAssessment = () => {
   }, []);
 
   const gaugeRotation = Math.min(180, Math.max(0, riskScore * 180));
+  const riskColorClass =
+    riskLevel === 'Critical Risk'
+      ? 'text-red-400'
+      : riskLevel === 'Moderate Risk'
+      ? 'text-amber-400'
+      : riskLevel === 'Low Risk'
+      ? 'text-emerald-400'
+      : 'text-slate-400';
 
   if (loading) {
     return (
@@ -72,24 +93,57 @@ const RiskAssessment = () => {
         <h3 className="text-lg text-slate-400 uppercase tracking-widest font-semibold mb-8">System Threat Level</h3>
 
         {/* Semi-circle Gauge */}
-        <div className="relative w-[300px] h-[150px] overflow-hidden mb-6">
-          <div className="absolute w-[300px] h-[300px] rounded-full border-[15px] border-slate-700 box-border"></div>
-          
-          <div className="absolute w-[300px] h-[300px] rounded-full border-[15px] border-transparent border-t-status-healthy border-l-status-healthy/50 box-border rotate-45"></div>
-          <div className="absolute w-[300px] h-[300px] rounded-full border-[15px] border-transparent border-t-status-bleached border-l-transparent box-border rotate-[135deg]"></div>
-          <div className="absolute w-[300px] h-[300px] rounded-full border-[15px] border-transparent border-t-status-dead border-l-transparent box-border rotate-[225deg] border-r-transparent"></div>
-          
-          {/* Needle */}
-          <div 
-            className="absolute bottom-0 left-[50%] w-2 h-[130px] bg-white origin-bottom rounded-t-full transition-transform duration-1000 ease-out"
-            style={{ transform: `translateX(-50%) rotate(${gaugeRotation - 90}deg)` }}
-          >
-            <div className="absolute -bottom-2 -left-2 w-6 h-6 rounded-full bg-accent-cyan shadow-[0_0_10px_rgba(0,240,255,0.8)] border-4 border-ocean-900"></div>
-          </div>
+        <div className="relative w-[300px] h-[165px] mb-4">
+          <svg viewBox="0 0 300 165" className="w-full h-full overflow-visible">
+            {/* Low Risk: 0.00 - 0.30 */}
+            <path
+              d="M 30 150 A 120 120 0 0 1 79.47 52.92"
+              fill="none"
+              stroke="#059669"
+              strokeWidth="18"
+              strokeLinecap="butt"
+            />
+            {/* Moderate Risk: 0.30 - 0.60 */}
+            <path
+              d="M 79.47 52.92 A 120 120 0 0 1 187.08 35.87"
+              fill="none"
+              stroke="#f59e0b"
+              strokeWidth="18"
+              strokeLinecap="butt"
+            />
+            {/* Critical Risk: 0.60 - 1.00 */}
+            <path
+              d="M 187.08 35.87 A 120 120 0 0 1 270 150"
+              fill="none"
+              stroke="#dc2626"
+              strokeWidth="18"
+              strokeLinecap="butt"
+            />
+            {/* Needle */}
+            <g
+              style={{
+                transform: `rotate(${gaugeRotation - 90}deg)`,
+                transformOrigin: '150px 150px',
+                transition: 'transform 1000ms ease-out',
+              }}
+            >
+              <line x1="150" y1="150" x2="150" y2="42" stroke="#ffffff" strokeWidth="6" strokeLinecap="round" />
+            </g>
+            <circle cx="150" cy="150" r="11" fill="#00f0ff" stroke="#0a1d33" strokeWidth="4" />
+          </svg>
         </div>
 
-        <div className="text-4xl font-display font-bold text-amber-400 mb-2">{riskLevel}</div>
+        <div className={`text-4xl font-display font-bold mb-2 ${riskColorClass}`}>{riskLevel}</div>
         <div className="text-slate-400 font-mono tracking-widest text-sm">INDEX: {riskScore.toFixed(3)}</div>
+        {error ? (
+          <div className="mt-4 px-4 py-2 rounded-lg bg-red-900/40 border border-red-500/40 text-red-200 text-sm">
+            {error}
+          </div>
+        ) : (
+          <div className="mt-4 text-xs text-slate-400 font-mono">
+            Based on {totals.records} scan(s): {totals.healthy} healthy, {totals.bleached} bleached, {totals.dead} dead ({totals.total} total)
+          </div>
+        )}
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
