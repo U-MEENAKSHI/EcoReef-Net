@@ -18,20 +18,23 @@ References:
 from __future__ import annotations
 
 import base64
-import io
+import datetime
 import os
 import time
 import uuid
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Tuple
 
 import cv2
+import gradio as gr
 import numpy as np
+import spaces
+from dotenv import load_dotenv
 from flask import Flask, jsonify, render_template, request
 from PIL import Image
 from pymongo import MongoClient
-import datetime
+
+load_dotenv()
 
 # ─── Conditional PyTorch Import ───────────────────────────────────
 TORCH_AVAILABLE = False
@@ -40,9 +43,10 @@ try:
     import torchvision
     from torchvision import transforms
     from torchvision.models.detection import (
-        fasterrcnn_mobilenet_v3_large_fpn,
         FasterRCNN_MobileNet_V3_Large_FPN_Weights,
+        fasterrcnn_mobilenet_v3_large_fpn,
     )
+
     TORCH_AVAILABLE = True
     print("[EcoReef-Net] ✓ PyTorch loaded successfully.")
 except Exception as e:
@@ -53,35 +57,47 @@ except Exception as e:
 # Application bootstrap
 # ─────────────────────────────────────────────────────────────────────
 app = Flask(__name__)
-# Enable CORS for the frontend if running on different ports
 try:
     from flask_cors import CORS
-    CORS(app)
+
+    CORS(app, resources={r"/*": {"origins": "*"}})
 except ImportError:
     pass
+
+
+@app.after_request
+def add_cors_headers(response):
+    response.headers["Access-Control-Allow-Origin"] = "*"
+    response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+    response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+    return response
+
 
 app.config["MAX_CONTENT_LENGTH"] = 128 * 1024 * 1024  # 128 MB upload cap
 
 # MongoDB Setup
-try:
-   mongo_uri = os.getenv("MONGODB_URI")
+mongo_uri = os.getenv("MONGO_URI")
+mongo_client = None
+records_collection = None
 
-   mongo_client = MongoClient(mongo_uri, serverSelectionTimeoutMS=5000)
-   db = mongo_client.ecoreef
-   records_collection = db.records
-    # Quick connectivity test
-   mongo_client.server_info()
-   print("[EcoReef-Net] ✓ Connected to MongoDB local instance.")
-except Exception as e:
-    print(f"[EcoReef-Net] ⚠ MongoDB not available locally: {e}")
-    mongo_client = None
+if mongo_uri:
+    try:
+        mongo_client = MongoClient(mongo_uri, serverSelectionTimeoutMS=5000)
+        db = mongo_client.ecoreef
+        records_collection = db.records
+        mongo_client.admin.command("ping")
+        print("[EcoReef-Net] ✓ Connected to MongoDB Atlas.")
+    except Exception as e:
+        print(f"[EcoReef-Net] ⚠ MongoDB Atlas connection failed: {e}")
+        mongo_client = None
+else:
+    print("[EcoReef-Net] ⚠ MONGO_URI not set; skipping MongoDB Atlas.")
 
 UPLOAD_DIR = Path("static/uploads")
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
-DEVICE = "cpu"
-if TORCH_AVAILABLE:
-    DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+DEVICE = "cuda" if (TORCH_AVAILABLE and torch.cuda.is_available()) else "cpu"
+
 
 # ─────────────────────────────────────────────────────────────────────
 # Coral label taxonomy
@@ -94,9 +110,9 @@ CORAL_LABELS = {
 }
 
 CORAL_COLORS = {
-    "Healthy Coral":  (0, 230, 180),   # Neon teal-green
-    "Bleached Coral": (255, 200, 60),   # Warm amber
-    "Dead Coral":     (255, 60, 80),    # Alert red
+    "Healthy Coral": (0, 230, 180),    # Neon teal-green
+    "Bleached Coral": (255, 200, 60),  # Warm amber
+    "Dead Coral": (255, 60, 80),       # Alert red
 }
 
 
@@ -123,39 +139,17 @@ class CLAHEEngine:
         )
 
     def enhance(self, bgr_image: np.ndarray) -> np.ndarray:
-        """
-        Apply CLAHE to a BGR image via LAB L-channel isolation.
-
-        Pipeline:
-        1. BGR → LAB conversion
-        2. Extract L-channel
-        3. Apply CLAHE to L-channel
-        4. Merge enhanced L with original A,B
-        5. LAB → BGR back-conversion
-        """
         lab = cv2.cvtColor(bgr_image, cv2.COLOR_BGR2LAB)
         l_channel, a_channel, b_channel = cv2.split(lab)
-
-        # Apply CLAHE to luminance channel only
         l_enhanced = self._clahe.apply(l_channel)
-
-        # Merge corrected L with original chrominance
         lab_enhanced = cv2.merge([l_enhanced, a_channel, b_channel])
-        bgr_enhanced = cv2.cvtColor(lab_enhanced, cv2.COLOR_LAB2BGR)
-
-        return bgr_enhanced
+        return cv2.cvtColor(lab_enhanced, cv2.COLOR_LAB2BGR)
 
     def enhance_hsv(self, bgr_image: np.ndarray) -> np.ndarray:
-        """
-        Secondary HSV-space enhancement pass on the Value channel
-        for deep-water images with extreme low-light conditions.
-        """
         hsv = cv2.cvtColor(bgr_image, cv2.COLOR_BGR2HSV)
         h, s, v = cv2.split(hsv)
-
         v_enhanced = self._clahe.apply(v)
         s_enhanced = self._clahe.apply(s)
-
         hsv_enhanced = cv2.merge([h, s_enhanced, v_enhanced])
         return cv2.cvtColor(hsv_enhanced, cv2.COLOR_HSV2BGR)
 
@@ -163,143 +157,121 @@ class CLAHEEngine:
 # ═════════════════════════════════════════════════════════════════════
 # STAGE 2A — Faster R-CNN Inference Engine (requires PyTorch)
 # ═════════════════════════════════════════════════════════════════════
+_RCNN_MODEL = None
+_RCNN_IS_FINETUNED = False
+_RCNN_TRANSFORM = transforms.Compose([transforms.ToTensor()]) if TORCH_AVAILABLE else None
+
+
+def _get_rcnn_model(device: torch.device):
+    global _RCNN_MODEL, _RCNN_IS_FINETUNED
+    if _RCNN_MODEL is None:
+        model = fasterrcnn_mobilenet_v3_large_fpn(
+            weights=FasterRCNN_MobileNet_V3_Large_FPN_Weights.DEFAULT,
+        )
+        checkpoint_path = Path("checkpoints/coral_model.pth")
+        if checkpoint_path.exists():
+            try:
+                from torchvision.models.detection.faster_rcnn import FastRCNNPredictor
+
+                print(f"[EcoReef-Net] Loading fine-tuned weights from {checkpoint_path}...")
+                num_classes = len(CORAL_LABELS)
+                in_features = model.roi_heads.box_predictor.cls_score.in_features
+                model.roi_heads.box_predictor = FastRCNNPredictor(in_features, num_classes)
+                model.load_state_dict(
+                    torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+                )
+                _RCNN_IS_FINETUNED = True
+                print("[EcoReef-Net] ✓ Fine-tuned weights loaded!")
+            except Exception as ckpt_err:
+                print(f"[EcoReef-Net] ⚠ Checkpoint incompatible with MobileNetV3 backbone: {ckpt_err}")
+                print("[EcoReef-Net] Using COCO pretrained weights.")
+        model.eval()
+        _RCNN_MODEL = model
+
+    _RCNN_MODEL.to(device)
+    return _RCNN_MODEL, _RCNN_IS_FINETUNED
+
+
+@spaces.GPU(duration=60)
+def _run_rcnn_gpu(rgb_image: np.ndarray, confidence_threshold: float = 0.70) -> List[dict]:
+    run_device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model, is_finetuned = _get_rcnn_model(run_device)
+
+    pil_image = Image.fromarray(rgb_image)
+    input_tensor = _RCNN_TRANSFORM(pil_image).unsqueeze(0).to(run_device)
+
+    with torch.no_grad():
+        predictions = model(input_tensor)
+
+    pred = predictions[0]
+    boxes = pred["boxes"].detach().cpu().numpy()
+    scores = pred["scores"].detach().cpu().numpy()
+    labels = pred["labels"].detach().cpu().numpy() if "labels" in pred else None
+
+    results = []
+    for i, score in enumerate(scores):
+        if score < confidence_threshold:
+            continue
+
+        x1, y1, x2, y2 = boxes[i].astype(int)
+        x1, y1 = max(0, x1), max(0, y1)
+        x2, y2 = min(rgb_image.shape[1], x2), min(rgb_image.shape[0], y2)
+        if x2 <= x1 or y2 <= y1:
+            continue
+
+        if is_finetuned and labels is not None:
+            label = CORAL_LABELS.get(int(labels[i]), "Unknown Coral")
+        else:
+            region = rgb_image[y1:y2, x1:x2]
+            if region.size == 0:
+                continue
+            label = classify_coral_health(region)
+
+        results.append(
+            {
+                "box": [int(x1), int(y1), int(x2), int(y2)],
+                "label": label,
+                "score": round(float(score), 4),
+            }
+        )
+
+    return results
+
+
 class FasterRCNNDetector:
     """
     Faster R-CNN (MobileNetV3-Large-FPN backbone) inference wrapper for
     coral health classification.
-
-    Uses the COCO-pretrained Faster R-CNN with MobileNetV3 backbone for
-    lightweight, efficient region proposal generation. Overlays a
-    deterministic coral health classifier based on HSV color distribution
-    analysis within each proposed bounding box.
-
-    MobileNetV3 offers ~4x fewer parameters than ResNet-50, enabling
-    faster inference on CPU with competitive detection accuracy.
-
-    For production deployment, swap in a fine-tuned checkpoint trained
-    on annotated coral reef datasets (e.g., CoralNet, AIMS, or
-    custom CVAT-annotated image sets) via `load_finetuned_weights()`.
 
     IEEE Ref: DOI 10.1109/8962770
     """
 
     CONFIDENCE_THRESHOLD = 0.70
 
-    def __init__(self, device: str):
+    def __init__(self, device: str = "cpu"):
         self.device = torch.device(device)
-        self._model = fasterrcnn_mobilenet_v3_large_fpn(
-            weights=FasterRCNN_MobileNet_V3_Large_FPN_Weights.DEFAULT,
-        )
-        self.is_finetuned = False
-
-        checkpoint_path = Path("checkpoints/coral_model.pth")
-        if checkpoint_path.exists():
-            try:
-                self.load_finetuned_weights(checkpoint_path)
-            except Exception as ckpt_err:
-                print(f"[EcoReef-Net] ⚠ Checkpoint incompatible with MobileNetV3 backbone: {ckpt_err}")
-                print("[EcoReef-Net] Using COCO pretrained weights.")
-
-        self._model.to(self.device)
-        self._model.eval()
-
-        self._transform = transforms.Compose([
-            transforms.ToTensor(),
-        ])
-
-    def load_finetuned_weights(self, weights_path: Path):
-        from torchvision.models.detection.faster_rcnn import FastRCNNPredictor
-        print(f"[EcoReef-Net] Loading fine-tuned weights from {weights_path}...")
-        num_classes = len(CORAL_LABELS)
-        in_features = self._model.roi_heads.box_predictor.cls_score.in_features
-        self._model.roi_heads.box_predictor = FastRCNNPredictor(in_features, num_classes)
-        self._model.load_state_dict(torch.load(weights_path, map_location=self.device, weights_only=True))
-        self.is_finetuned = True
-        print("[EcoReef-Net] ✓ Fine-tuned weights loaded!")
+        _get_rcnn_model(torch.device("cpu"))
+        self.is_finetuned = _RCNN_IS_FINETUNED
 
     def detect(self, bgr_image: np.ndarray) -> List[dict]:
-        """
-        Run full detection pipeline on a CLAHE-enhanced BGR image.
-
-        Returns a list of detection dictionaries:
-          { "box": [x1,y1,x2,y2], "label": str, "score": float }
-        """
         rgb_image = cv2.cvtColor(bgr_image, cv2.COLOR_BGR2RGB)
-        detections = self._run_rcnn_inference(rgb_image)
+        try:
+            detections = _run_rcnn_gpu(rgb_image, self.CONFIDENCE_THRESHOLD)
+        except Exception as gpu_err:
+            print(f"[EcoReef-Net] ⚠ R-CNN inference fallback: {gpu_err}")
+            detections = []
 
         if len(detections) > 0:
             return detections
 
-        # Fallback: coral-specific color segmentation detector
         return color_based_coral_detection(bgr_image)
-
-    def _run_rcnn_inference(self, rgb_image: np.ndarray) -> List[dict]:
-        """
-        Core Faster R-CNN inference loop.
-
-        Pipeline:
-        1. RGB ndarray → PIL Image → Tensor
-        2. Tensor → device → model forward pass
-        3. Filter predictions by confidence ≥ 0.70
-        4. Classify detected regions via HSV coral health analysis
-        """
-        pil_image = Image.fromarray(rgb_image)
-        input_tensor = self._transform(pil_image).unsqueeze(0).to(self.device)
-
-        with torch.no_grad():
-            predictions = self._model(input_tensor)
-
-        pred = predictions[0]
-        boxes = pred["boxes"].cpu().numpy()
-        scores = pred["scores"].cpu().numpy()
-        if "labels" in pred:
-            labels = pred["labels"].cpu().numpy()
-        else:
-            labels = None
-
-        results = []
-        for i, score in enumerate(scores):
-            if score < self.CONFIDENCE_THRESHOLD:
-                continue
-
-            x1, y1, x2, y2 = boxes[i].astype(int)
-            
-            if self.is_finetuned and labels is not None:
-                # If fine-tuned, model natively predicts the coral health class
-                label_idx = int(labels[i])
-                label = CORAL_LABELS.get(label_idx, "Unknown Coral")
-            else:
-                # Fallback: Classify coral health from the region's color profile
-                region = rgb_image[y1:y2, x1:x2]
-                if region.size == 0:
-                    continue
-                label = classify_coral_health(region)
-
-            results.append({
-                "box": [int(x1), int(y1), int(x2), int(y2)],
-                "label": label,
-                "score": round(float(score), 4),
-            })
-
-        return results
 
 
 # ═════════════════════════════════════════════════════════════════════
 # STAGE 2B — OpenCV Contour-Based Detector (Fallback)
 # ═════════════════════════════════════════════════════════════════════
 class ContourCoralDetector:
-    """
-    OpenCV contour-based region proposal with HSV coral health
-    classification. Serves as the primary detector when PyTorch
-    is unavailable, or as a fallback when Faster R-CNN produces
-    no high-confidence detections for pure underwater scenes.
-
-    Pipeline:
-    1. BGR → Grayscale → Gaussian blur → Adaptive threshold
-    2. Morphological operations to clean noise
-    3. Contour extraction → Filter by area
-    4. Classify each region by HSV distribution
-    """
+    """OpenCV contour-based region proposal with HSV coral health classification."""
 
     CONFIDENCE_THRESHOLD = 0.70
 
@@ -311,23 +283,16 @@ class ContourCoralDetector:
 # Shared Detection Utilities
 # ═════════════════════════════════════════════════════════════════════
 def classify_coral_health(rgb_region: np.ndarray) -> str:
-    """
-    Classify a coral region as Healthy, Bleached, or Dead based
-    on its HSV and LAB color distribution.
-    """
     hsv = cv2.cvtColor(rgb_region, cv2.COLOR_RGB2HSV)
-    l_channel = cv2.cvtColor(rgb_region, cv2.COLOR_RGB2LAB)[:,:,0]
-    
-    h, s, v = cv2.split(hsv)
+    l_channel = cv2.cvtColor(rgb_region, cv2.COLOR_RGB2LAB)[:, :, 0]
+    _, s, v = cv2.split(hsv)
 
     mean_s = float(np.mean(s))
     mean_v = float(np.mean(v))
     mean_l = float(np.mean(l_channel))
 
-    # Bleached coral is highly reflective (brightest objects in the water), regardless of water tint
     if mean_l > 125 or mean_v > 145:
         return "Bleached Coral"
-    # Dead coral / rubble tends to be darker and less saturated
     elif mean_s < 120 or mean_v < 110:
         return "Dead Coral"
     else:
@@ -335,38 +300,26 @@ def classify_coral_health(rgb_region: np.ndarray) -> str:
 
 
 def color_based_coral_detection(bgr_image: np.ndarray) -> List[dict]:
-    """
-    Contour-based region proposal with HSV coral health
-    classification.
-
-    Pipeline:
-    1. BGR → Grayscale → Gaussian blur → Adaptive threshold
-    2. Morphological operations to clean noise
-    3. Contour extraction → Filter by area
-    4. Classify each region by HSV distribution
-    5. Non-Maximum Suppression to deduplicate
-    """
     gray = cv2.cvtColor(bgr_image, cv2.COLOR_BGR2GRAY)
     blurred = cv2.GaussianBlur(gray, (11, 11), 0)
 
-    # Adaptive threshold for complex underwater textures
     thresh = cv2.adaptiveThreshold(
-        blurred, 255,
+        blurred,
+        255,
         cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
         cv2.THRESH_BINARY_INV,
         blockSize=51,
         C=8,
     )
 
-    # Morphological closing to consolidate fragments
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
     closed = cv2.morphologyEx(thresh, cv2.MORPH_CLOSE, kernel, iterations=2)
 
     contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
     h_img, w_img = bgr_image.shape[:2]
-    min_area = (h_img * w_img) * 0.005  # Min 0.5% of image
-    max_area = (h_img * w_img) * 0.40   # Max 40%  of image
+    min_area = (h_img * w_img) * 0.005
+    max_area = (h_img * w_img) * 0.40
 
     rgb_image = cv2.cvtColor(bgr_image, cv2.COLOR_BGR2RGB)
     results = []
@@ -377,52 +330,49 @@ def color_based_coral_detection(bgr_image: np.ndarray) -> List[dict]:
             continue
 
         x, y, w, h = cv2.boundingRect(contour)
-
-        # Skip very thin or very flat boxes
         aspect = w / max(h, 1)
         if aspect > 6 or aspect < 0.16:
             continue
 
-        region = rgb_image[y:y + h, x:x + w]
+        region = rgb_image[y : y + h, x : x + w]
         if region.size == 0:
             continue
 
         label = classify_coral_health(region)
-
-        # Confidence score derived from region quality metrics
         compactness = area / (w * h) if (w * h) > 0 else 0
         confidence = min(0.70 + compactness * 0.25, 0.98)
 
-        results.append({
-            "box": [int(x), int(y), int(x + w), int(y + h)],
-            "label": label,
-            "score": round(confidence, 4),
-        })
+        results.append(
+            {
+                "box": [int(x), int(y), int(x + w), int(y + h)],
+                "label": label,
+                "score": round(confidence, 4),
+            }
+        )
 
-    # Deduplicate via Non-Maximum Suppression
     filtered = nms_filter(results, iou_threshold=0.45)
-    
-    # Failsafe: if nothing is detected, classify the entire image
+
     if not filtered:
         h, w = bgr_image.shape[:2]
         label = classify_coral_health(cv2.cvtColor(bgr_image, cv2.COLOR_BGR2RGB))
-        filtered.append({
-            "box": [10, 10, w - 10, h - 10],
-            "label": label,
-            "score": 1.0
-        })
-        
+        filtered.append(
+            {
+                "box": [10, 10, max(11, w - 10), max(11, h - 10)],
+                "label": label,
+                "score": 1.0,
+            }
+        )
+
     return filtered
 
 
 def nms_filter(detections: List[dict], iou_threshold: float = 0.45) -> List[dict]:
-    """Greedy NMS to remove overlapping detections."""
     if not detections:
         return []
 
     if TORCH_AVAILABLE:
         boxes = np.array([d["box"] for d in detections], dtype=np.float32)
-        scores = np.array([d["score"] for d in detections])
+        scores = np.array([d["score"] for d in detections], dtype=np.float32)
         indices = torchvision.ops.nms(
             torch.tensor(boxes),
             torch.tensor(scores),
@@ -430,7 +380,6 @@ def nms_filter(detections: List[dict], iou_threshold: float = 0.45) -> List[dict
         ).numpy()
         return [detections[i] for i in indices]
 
-    # Pure-numpy NMS fallback
     boxes = np.array([d["box"] for d in detections], dtype=np.float32)
     scores = np.array([d["score"] for d in detections])
     order = scores.argsort()[::-1]
@@ -453,7 +402,9 @@ def nms_filter(detections: List[dict], iou_threshold: float = 0.45) -> List[dict
         intersection = inter_w * inter_h
 
         area_i = (boxes[i, 2] - boxes[i, 0]) * (boxes[i, 3] - boxes[i, 1])
-        areas_j = (boxes[order[1:], 2] - boxes[order[1:], 0]) * (boxes[order[1:], 3] - boxes[order[1:], 1])
+        areas_j = (boxes[order[1:], 2] - boxes[order[1:], 0]) * (
+            boxes[order[1:], 3] - boxes[order[1:], 1]
+        )
         union = area_i + areas_j - intersection
 
         iou = intersection / np.maximum(union, 1e-6)
@@ -467,10 +418,6 @@ def nms_filter(detections: List[dict], iou_threshold: float = 0.45) -> List[dict
 # Result Rendering — Bounding Box Overlay
 # ═════════════════════════════════════════════════════════════════════
 def render_detections(bgr_image: np.ndarray, detections: List[dict]) -> np.ndarray:
-    """
-    Draw labeled bounding boxes onto the image canvas.
-    Uses anti-aliased text with background rectangles for readability.
-    """
     canvas = bgr_image.copy()
     font = cv2.FONT_HERSHEY_SIMPLEX
     font_scale = 0.55
@@ -482,12 +429,10 @@ def render_detections(bgr_image: np.ndarray, detections: List[dict]) -> np.ndarr
         score = det["score"]
         color = CORAL_COLORS.get(label, (200, 200, 200))
 
-        # Bounding box
         cv2.rectangle(canvas, (x1, y1), (x2, y2), color, thickness)
 
-        # Label background
         text = f"{label} {score:.0%}"
-        (tw, th), baseline = cv2.getTextSize(text, font, font_scale, 1)
+        (tw, th), _ = cv2.getTextSize(text, font, font_scale, 1)
         cv2.rectangle(canvas, (x1, y1 - th - 10), (x1 + tw + 6, y1), color, -1)
         cv2.putText(canvas, text, (x1 + 3, y1 - 5), font, font_scale, (0, 0, 0), 1, cv2.LINE_AA)
 
@@ -498,7 +443,6 @@ def render_detections(bgr_image: np.ndarray, detections: List[dict]) -> np.ndarr
 # Utility — NumPy array → Base64 data URI
 # ═════════════════════════════════════════════════════════════════════
 def ndarray_to_base64(bgr_image: np.ndarray, fmt: str = ".png") -> str:
-    """Encode a BGR ndarray as a base64 data-URI string."""
     success, buffer = cv2.imencode(fmt, bgr_image)
     if not success:
         raise ValueError("Failed to encode image buffer")
@@ -529,47 +473,46 @@ else:
 # ═════════════════════════════════════════════════════════════════════
 # ROUTES
 # ═════════════════════════════════════════════════════════════════════
-
 @app.route("/", methods=["GET"])
 def index():
-    """GET / — Render the primary tracking visual control center."""
     return render_template("index.html")
+
+
+@app.route("/health", methods=["GET"])
+@app.route("/flask/health", methods=["GET"])
+def health():
+    return jsonify({"status": "ok", "model": MODEL_NAME, "device": DEVICE})
 
 
 def process_image_pipeline(file_bytes: np.ndarray) -> dict:
     t_start = time.perf_counter()
 
-    # ── Decode image ──────────────────────────────────────────────
     t_decode_start = time.perf_counter()
     original_bgr = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
-
     if original_bgr is None:
         raise ValueError("Could not decode image. Supported formats: PNG, JPG, BMP, TIFF.")
 
-    # Resize if excessively large (preserve aspect ratio)
     max_dim = 1280
     h, w = original_bgr.shape[:2]
     if max(h, w) > max_dim:
         scale = max_dim / max(h, w)
-        original_bgr = cv2.resize(original_bgr, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+        original_bgr = cv2.resize(
+            original_bgr, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA
+        )
         h, w = original_bgr.shape[:2]
 
     t_decode = time.perf_counter() - t_decode_start
 
-    # ── Stage 1: CLAHE Enhancement ────────────────────────────────
     t_clahe_start = time.perf_counter()
     enhanced_bgr = clahe_engine.enhance(original_bgr)
     t_clahe = time.perf_counter() - t_clahe_start
 
-    # ── Stage 2: Detection Inference ──────────────────────────────
     t_infer_start = time.perf_counter()
     detections = coral_detector.detect(enhanced_bgr)
     t_infer = time.perf_counter() - t_infer_start
 
-    # ── Render detections onto canvas ─────────────────────────────
     annotated_bgr = render_detections(enhanced_bgr, detections)
 
-    # ── Compute analytics ─────────────────────────────────────────
     total_corals = len(detections)
     counts = {"Healthy Coral": 0, "Bleached Coral": 0, "Dead Coral": 0}
     for det in detections:
@@ -577,14 +520,14 @@ def process_image_pipeline(file_bytes: np.ndarray) -> dict:
         if label in counts:
             counts[label] += 1
 
-    percentages = {}
-    for label, count in counts.items():
-        percentages[label] = round((count / total_corals * 100), 1) if total_corals > 0 else 0.0
+    percentages = {
+        label: round((count / total_corals * 100), 1) if total_corals > 0 else 0.0
+        for label, count in counts.items()
+    }
 
     t_total = time.perf_counter() - t_start
 
-    # ── Encode response images ────────────────────────────────────
-    payload = {
+    return {
         "original_image": ndarray_to_base64(original_bgr),
         "clahe_image": ndarray_to_base64(enhanced_bgr),
         "annotated_image": ndarray_to_base64(annotated_bgr),
@@ -607,14 +550,13 @@ def process_image_pipeline(file_bytes: np.ndarray) -> dict:
         },
     }
 
-    return payload
 
-@app.route("/process", methods=["POST"])
-@app.route("/api/process", methods=["POST"])
+@app.route("/process", methods=["POST", "OPTIONS"])
+@app.route("/api/process", methods=["POST", "OPTIONS"])
 def process():
-    """
-    POST /process and /api/process — Full dual-stage inference pipeline.
-    """
+    if request.method == "OPTIONS":
+        return "", 200
+
     if "image" not in request.files:
         return jsonify({"error": "No image file provided. Use field name 'image'."}), 400
 
@@ -630,73 +572,101 @@ def process():
     except Exception as e:
         return jsonify({"error": str(e)}), 400
 
-@app.route("/process-collection", methods=["POST"])
-@app.route("/api/process-collection", methods=["POST"])
-def process_collection():
-    files = request.files.getlist("images")
 
-    if not files:
+@app.route("/flask/process-collection", methods=["POST", "OPTIONS"])
+@app.route("/process-collection", methods=["POST", "OPTIONS"])
+def process_collection():
+    if request.method == "OPTIONS":
+        return "", 200
+
+    image_items = []
+
+    if request.is_json:
+        payload = request.get_json(silent=True) or {}
+        for idx, item in enumerate(payload.get("images") or []):
+            if isinstance(item, dict):
+                data_url = item.get("data", "")
+                name = item.get("name", f"image_{idx}")
+            else:
+                data_url = str(item)
+                name = f"image_{idx}"
+
+            if not data_url:
+                continue
+
+            b64_part = data_url.split(",", 1)[1] if "," in data_url else data_url
+            raw_bytes = base64.b64decode(b64_part)
+            image_items.append((name, np.frombuffer(raw_bytes, dtype=np.uint8)))
+    else:
+        for file in request.files.getlist("images"):
+            if file.filename == "":
+                continue
+            image_items.append((file.filename, np.frombuffer(file.read(), np.uint8)))
+
+    if not image_items:
         return jsonify({"error": "No images uploaded"}), 400
 
     results = []
-
-    for file in files:
-        if file.filename == "":
-            continue
-
-        file_bytes = np.frombuffer(file.read(), np.uint8)
-
+    for name, file_bytes in image_items:
         try:
             payload = process_image_pipeline(file_bytes)
             results.append(payload)
         except Exception as e:
-            print(f"Error processing {file.filename}: {e}")
+            print(f"Error processing {name}: {e}")
             continue
 
-    return jsonify({
-        "total_images": len(results),
-        "results": results
-    })
+    return jsonify(
+        {
+            "total_images": len(results),
+            "results": results,
+        }
+    )
 
 
-@app.route("/api/save", methods=["POST"])
+@app.route("/api/save", methods=["POST", "OPTIONS"])
 def save_record():
-    """POST /api/save — Stores execution metadata into MongoDB."""
-    if mongo_client is None:
+    if request.method == "OPTIONS":
+        return "", 200
+
+    if mongo_client is None or records_collection is None:
         return jsonify({"error": "MongoDB is not connected."}), 503
-        
-    data = request.json
+
+    data = request.get_json(silent=True)
     if not data:
         return jsonify({"error": "No JSON payload provided."}), 400
-        
+
     record = {
         "imageId": data.get("imageId", str(uuid.uuid4())),
-        "timestamp": data.get("timestamp", datetime.datetime.utcnow().isoformat()),
+        "timestamp": data.get(
+            "timestamp", datetime.datetime.now(datetime.timezone.utc).isoformat()
+        ),
         "counts": data.get("counts", {}),
         "riskScore": data.get("riskScore", 0),
         "riskLevel": data.get("riskLevel", "Unknown"),
-        "imageUrl": data.get("imageUrl", "")  # In production, save to S3 and store URL.
+        "imageUrl": data.get("imageUrl", ""),
     }
-    
+
     try:
         inserted = records_collection.insert_one(record)
         return jsonify({"success": True, "id": str(inserted.inserted_id)})
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
-@app.route("/api/records", methods=["GET"])
+
+@app.route("/api/records", methods=["GET", "OPTIONS"])
 def get_records():
-    """GET /api/records — Fetches historical detection logs."""
-    if mongo_client is None:
+    if request.method == "OPTIONS":
+        return "", 200
+
+    if mongo_client is None or records_collection is None:
         return jsonify({"error": "MongoDB is not connected.", "records": []}), 503
-        
+
     try:
         docs = list(records_collection.find().sort("timestamp", -1).limit(100))
         for doc in docs:
             doc["_id"] = str(doc["_id"])
-            # Do not send back huge base64 imageUrls for table to save bandwidth
             if "imageUrl" in doc:
-                del doc["imageUrl"] 
+                del doc["imageUrl"]
         return jsonify({"records": docs})
     except Exception as e:
         return jsonify({"error": str(e)}), 500
@@ -711,4 +681,30 @@ if __name__ == "__main__":
     print(f"  Model: {MODEL_NAME}")
     print("  http://127.0.0.1:5000")
     print("=" * 60)
-    app.run(host="0.0.0.0", port=5000, debug=True)
+
+    @spaces.GPU(duration=60)
+    def _zerogpu_health_check(x: str) -> str:
+        return f"GPU ready: {x}"
+
+    with gr.Blocks() as _zerogpu_demo:
+        _inp = gr.Textbox(value="EcoReef-Net")
+        _out = gr.Textbox()
+        gr.Button("Check GPU").click(_zerogpu_health_check, inputs=_inp, outputs=_out)
+
+        from fastapi import Request as FastAPIRequest
+    from fastapi.responses import Response as FastAPIResponse
+    from starlette.middleware.wsgi import WSGIMiddleware
+    import httpx
+
+    _zerogpu_demo.app.mount("/flask", WSGIMiddleware(app))
+
+    @_zerogpu_demo.app.api_route("/flask/process-collection", methods=["POST", "OPTIONS"])
+    async def _hf_process_collection(req: FastAPIRequest):
+        if req.method == "OPTIONS":
+            return FastAPIResponse(status_code=200, headers={"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "POST, OPTIONS", "Access-Control-Allow-Headers": "Content-Type"})
+        body = await req.body()
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            r = await client.post("http://127.0.0.1:7860/flask/process-collection", content=body, headers={"Content-Type": req.headers.get("content-type", "application/json")})
+        return FastAPIResponse(content=r.content, status_code=r.status_code, media_type=r.headers.get("content-type", "application/json"), headers={"Access-Control-Allow-Origin": "*"})
+
+    _zerogpu_demo.launch(server_name="0.0.0.0", server_port=7860, share=False)
